@@ -1,0 +1,119 @@
+#!/usr/bin/env node
+// PreToolUse guard. Full rules apply only while a factory run is active; factory
+// state and configuration stay protected in any repository that uses the factory.
+// This is defence in depth against mistakes and injected instructions, not a sandbox.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { loadConfig } from './config.mjs';
+import { CONFIG_FILE, isActive, listRuns, matchesAny, repoRoot } from './lib.mjs';
+
+const STATE = /\.sdlc[\\/]+runs/i;
+const CONFIG = /sdlc\.config\.json/i;
+const DECISION = /sdlc-factory:(approve|reject|retry|cancel)\b/i;
+// Tools and commands that can feed text back in as if the user had typed it.
+const REINJECTS = /cron|schedul|wakeup|trigger|send_?message|start_session|hand_off/i;
+const HARMLESS_REDIRECT = /\d?>\s*&\d|\d?>\s*(\/dev\/null|\$null|nul\b)/gi;
+const SHELL_WRITES = /(>|\b(rm|mv|cp|del|tee|sed\s+-i|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|writeFile\w*)\b)/i;
+const DB_TOOL = /^mcp__.*(sql|db|database|postgres|mysql|oracle|mongo|sqlite|snowflake)/i;
+const DB_WRITE_NAME = /(^|[_-])(insert|update|delete|drop|create|write|remove|upsert|replace|truncate)([_-]|[A-Z]|$)/;
+const SQL_STATEMENT = /^\s*\(?\s*(insert|update|delete|merge|drop|alter|truncate|create|grant|revoke|replace|upsert|call|exec|execute|copy)\b/i;
+const SQL_IN_CTE = /^\s*with\b[\s\S]*\b(insert\s+into|delete\s+from|update\s+[\w.]+\s+set)\b/i;
+const MERGE_TOOL = /^mcp__.*?__(accept_merge_request|merge(_?(pull_?request|merge_?request|pr|branch))?)$/i;
+const HOST_WRITE = /^mcp__.*(createJira|editJira|transitionJira|addComment|addOrEdit|addWorklog|createConfluence|updateConfluence|executeWrite|executeDestructive|createPullRequest|create_pull_request|create_merge_request|push_files|create_or_update_file|delete_file|create_branch)/i;
+// "git <subcommand>", allowing global options such as -C <dir> or -c k=v before it.
+const GIT = String.raw`\bgit(?:\.exe)?(?:\s+-[Cc]\s+(?:"[^"]*"|\S+)|\s+--[\w-]+(?:=\S+)?)*\s+`;
+
+const gitCall = (cmd, rest) => new RegExp(GIT + rest, 'i').test(cmd);
+
+export function writesSql(args) {
+  const strings = [];
+  const walk = (v) => (typeof v === 'string' ? strings.push(v) : v && typeof v === 'object' && Object.values(v).forEach(walk));
+  walk(args);
+  return strings.some((text) =>
+    text
+      .replace(/'(?:[^']|'')*'|"[^"]*"|`[^`]*`|--[^\n]*|\/\*[\s\S]*?\*\//g, ' _ ')
+      .split(';')
+      .some((statement) => SQL_STATEMENT.test(statement) || SQL_IN_CTE.test(statement)),
+  );
+}
+
+const deny = (reason) => ({ decision: 'deny', reason });
+
+/** Returns {decision, reason} to deny or escalate a tool call, or null to stay out of the way. */
+export function decide(input, root, runs, inUse = true) {
+  const { tool_name: tool = '', tool_input: args = {}, agent_type: agent = '' } = input;
+  const role = agent.startsWith('sdlc-factory:') ? agent.slice('sdlc-factory:'.length) : null;
+  const isShell = tool === 'Bash' || tool === 'PowerShell';
+  const cmd = isShell ? String(args.command ?? '') : '';
+  const active = runs.length > 0;
+
+  if ((REINJECTS.test(tool) && DECISION.test(JSON.stringify(args))) || DECISION.test(cmd)) {
+    return deny('Approvals come only from the user typing the command.');
+  }
+  if (!inUse) return null;
+  // With no run active the user may still ask for config help, so prompt them instead of refusing.
+  const configChange = () => (active ? deny('Gate configuration cannot change while a run is active.') : { decision: 'ask', reason: `This changes ${CONFIG_FILE}, which controls factory gates and the commands it runs.` });
+
+  if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(tool)) {
+    const file = path.resolve(input.cwd ?? root, args.file_path ?? args.notebook_path ?? '');
+    if (STATE.test(file)) return deny('Factory state can only be changed by the engine.');
+    if (CONFIG.test(path.basename(file))) return configChange();
+    if (!role || !active || (inside(os.tmpdir(), file) && !inside(root, file))) return null;
+    const run = runs.find((r) => inside(path.join(root, r.worktree), file));
+    if (!run) return deny(`The ${role} agent may only write inside its story worktree.`);
+    const relative = path.relative(path.join(root, run.worktree), file);
+    if (role === 'builder' && ['build', 'fix'].includes(run.stage) && fs.existsSync(file) && matchesAny(relative, loadConfig(root).paths.tests)) {
+      return deny('Existing tests are locked while building. Fix the production code. If a test is genuinely wrong, report it instead.');
+    }
+    return null;
+  }
+
+  if (isShell) {
+    if (/factory\.mjs["']?\s+(approve|reject|retry|cancel|human)\b|\bhumanDecision\b|\bnode(\.exe)?\b[^;&|]*human\.mjs|\|\s*node\b[^;&|]*human\.mjs/i.test(cmd)) return deny('Approvals come only from the user typing the command.');
+    const writes = SHELL_WRITES.test(cmd.replace(HARMLESS_REDIRECT, ''));
+    if (writes && STATE.test(cmd)) return deny('Do not modify factory state from the shell.');
+    if (writes && CONFIG.test(cmd)) return configChange();
+    if (!active) return null;
+    const base = loadConfig(root).baseBranch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (gitCall(cmd, String.raw`push\b[^|;&]*(\s--force(?!-with-lease)\b|\s-f\b|\s\+[\w/.-])`)) return deny('Force push is blocked while a factory run is active.');
+    if (gitCall(cmd, String.raw`push\b[^|;&]*[\s:+](refs/heads/)?${base}(?=$|\s|["';&|])`)) return deny('Pushing to the base branch is blocked. Release goes through a pull request.');
+    if (/\bgh(\.exe)?\s+(pr\s+merge|api\b[^|;&]*\/merges?\b)/i.test(cmd)) return deny('The factory never merges. A person merges the pull request.');
+    if (role && gitCall(cmd, String.raw`(merge|rebase|reset\s+--hard)(?![\w-])`)) return deny('Factory agents may not merge, rebase or hard-reset.');
+    if (role && role !== 'release-manager' && gitCall(cmd, String.raw`push(?![\w-])`)) return deny('Only the release manager may push.');
+    return null;
+  }
+
+  if (!active) return null;
+  if (DB_TOOL.test(tool) && (DB_WRITE_NAME.test(tool.split('__').pop()) || writesSql(args))) {
+    return deny('Database access is read-only while a factory run is active. Schema and data changes go into reviewed migration files.');
+  }
+  if (MERGE_TOOL.test(tool)) return deny('The factory never merges. A person merges the pull request.');
+  if (role && role !== 'release-manager' && HOST_WRITE.test(tool)) return deny(`The ${role} agent may not write to the tracker or repository host.`);
+  return null;
+}
+
+function inside(dir, file) {
+  const rel = path.relative(dir, file);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function main() {
+  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const root = repoRoot(input.cwd ?? process.cwd());
+  const inUse = Boolean(root) && (fs.existsSync(path.join(root, '.sdlc')) || fs.existsSync(path.join(root, CONFIG_FILE)));
+  const verdict = decide(input, root ?? process.cwd(), inUse ? listRuns(root).filter(isActive) : [], inUse);
+  if (!verdict) return;
+  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: verdict.decision, permissionDecisionReason: `[sdlc-factory] ${verdict.reason}` } }));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  try {
+    main();
+  } catch (e) {
+    // Fail closed: exit code 2 blocks the call and shows why.
+    console.error(`[sdlc-factory] guard error: ${e.message}`);
+    process.exit(2);
+  }
+}

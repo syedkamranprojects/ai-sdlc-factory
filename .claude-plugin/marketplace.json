@@ -1,0 +1,7 @@
+{
+  "name": "sdlc-factory-marketplace",
+  "owner": { "name": "sdlc-factory" },
+  "plugins": [
+    { "name": "sdlc-factory", "source": "./", "description": "AI-native SDLC factory" }
+  ]
+}
