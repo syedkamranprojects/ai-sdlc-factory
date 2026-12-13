@@ -4,9 +4,28 @@ An AI-native software development lifecycle as a Claude Code plugin. A Jira stor
 
 It follows the six stages of [Anthropic's AI-native SDLC playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook): each stage commits a file the next one reads.
 
-## Install
+## Installation and setup for Claude
 
-Needs Claude Code, Node 18+ and Git 2.31+.
+This is a plugin for **Claude Code** (terminal, or the Code tab of the Claude desktop app). It does not run in ordinary claude.ai chat, because it needs Git and Node on your machine.
+
+### 1. Prerequisites
+
+- [Claude Code](https://code.claude.com/docs/en/setup), signed in
+- Node 18 or later, and Git 2.31 or later, both on your PATH
+
+```powershell
+claude --version
+```
+
+```powershell
+node --version
+```
+
+```powershell
+git --version
+```
+
+### 2. Install the plugin
 
 ```powershell
 claude plugin marketplace add syedkamranprojects/ai-sdlc-factory
@@ -16,7 +35,87 @@ claude plugin marketplace add syedkamranprojects/ai-sdlc-factory
 claude plugin install sdlc-factory@sdlc-factory-marketplace
 ```
 
-A private repository works if Git on your machine is signed in to it. To try it for one session from a clone: `claude --plugin-dir <folder>`.
+Or, inside a terminal `claude` session: `/plugin marketplace add syedkamranprojects/ai-sdlc-factory`, then `/plugin install sdlc-factory@sdlc-factory-marketplace`.
+
+### 3. Check it
+
+```powershell
+claude plugin list
+```
+
+You should see `sdlc-factory@sdlc-factory-marketplace` as enabled. Start a new session so the commands and hooks load.
+
+### 4. Connect your tools (MCP)
+
+All are optional; see [MCP tools](#mcp-tools) for what you lose without each. Skip any you have already connected.
+
+Jira (Atlassian), then run `/mcp` in a session to sign in:
+
+```powershell
+claude mcp add --scope user --transport http atlassian https://mcp.atlassian.com/v2/mcp
+```
+
+Selenium, using the community server [@angiejones/mcp-selenium](https://www.npmjs.com/package/@angiejones/mcp-selenium). On Windows:
+
+```powershell
+claude mcp add --scope user selenium -- cmd /c npx -y @angiejones/mcp-selenium
+```
+
+On macOS or Linux, leave out `cmd /c`.
+
+Git host and database: add the MCP server your team uses, following its own instructions. Give the database server a **read-only account**. Without a Git host server the release step uses the `gh` CLI if present, otherwise it lists the commands for you to run.
+
+```powershell
+claude mcp list
+```
+
+### 5. Set up your project
+
+Open Claude Code in your project's Git repository (it needs at least one commit), then run:
+
+```
+/sdlc-factory:init
+```
+
+Check `commands` and `baseBranch` in the new `sdlc.config.json`, especially `commands.test`. Commit the file.
+
+### 6. Run your first story
+
+Start small and low risk:
+
+```
+/sdlc-factory:run PROJ-123
+```
+
+Without Jira, pass a description instead: `/sdlc-factory:run add a health check endpoint`. When the run stops for you, read the file it names, then type the `approve` or `reject` command it shows.
+
+### Update or remove
+
+```powershell
+claude plugin marketplace update sdlc-factory-marketplace
+```
+
+```powershell
+claude plugin update sdlc-factory@sdlc-factory-marketplace
+```
+
+```powershell
+claude plugin uninstall sdlc-factory@sdlc-factory-marketplace
+```
+
+```powershell
+claude plugin marketplace remove sdlc-factory-marketplace
+```
+
+### Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| `/sdlc-factory:...` commands are missing | Run `claude plugin list`, then start a new session |
+| Approve says the hook did not run | Type the full command including `sdlc-factory:`; check `node --version` works |
+| The run stops with "No test command configured" | Set `commands.test` in `sdlc.config.json`, then `/sdlc-factory:retry <KEY>` |
+| "Base branch not found" | Set `baseBranch` in `sdlc.config.json` |
+| A run seems stuck | `/sdlc-factory:status`, then `/sdlc-factory:run <KEY>` to resume |
 
 ## Use
 
