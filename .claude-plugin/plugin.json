@@ -1,6 +1,6 @@
 {
   "name": "sdlc-factory",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "AI-native SDLC factory: Jira story to intent, spec, plan, tests, code, review, QA, release and incidents, with deterministic gates and human approvals.",
   "license": "MIT",
   "keywords": ["sdlc", "jira", "software-factory", "review", "qa"]

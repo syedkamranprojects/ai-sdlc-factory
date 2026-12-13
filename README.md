@@ -147,7 +147,7 @@ Check `commands` after `init`: with no `test` command the run stops at verificat
 | Test | review, in parallel | security (Opus), code, plus UX, UI, data when relevant | `reviews/*.md` | all must pass |
 | Test | QA | qa-engineer (Sonnet), Selenium and read-only DB | `reviews/qa.md` | must pass |
 | Deploy | approval | approver (Opus) | `reviews/approver.md` | approve or escalate |
-| Deploy | release | release-manager (Sonnet) | PR, `release.md` | human if high risk |
+| Deploy | release | release-manager (Sonnet) | PR, `release.md` | human, always (it permits the push) |
 | Deploy | deploy (optional) | engine: deploy, smoke, rollback | | human, always |
 | Maintain | incident | incident-analyst (Sonnet) | new story | you decide to run it |
 
@@ -172,11 +172,12 @@ Use a **read-only database account**, and point QA at a local or test environmen
 
 ## Configuration
 
-`sdlc.config.json` overrides the defaults in `scripts/config.mjs`: `baseBranch`, `protectedBranches`, `commands`, `gates` (`always`, `high-risk`, `never`), `limits`, `models`, `policies`, `paths`, `maxDiffLines`, `release.mode` (`pr` or `branch`). On a mixed Windows and Unix team, a command can be `{ "win32": "gradlew.bat test", "default": "./gradlew test" }`. Any `models` entry can be `fable` if your account has usage credits for it.
+`sdlc.config.json` overrides the defaults in `scripts/config.mjs`: `baseBranch`, `protectedBranches`, `commands`, `gates` (`always`, `high-risk`, `never`; the release gate is always on in `pr` mode), `limits`, `models`, `policies`, `paths`, `maxDiffLines`, `release.mode` (`pr` or `branch`). On a mixed Windows and Unix team, a command can be `{ "win32": "gradlew.bat test", "default": "./gradlew test" }`. Any `models` entry can be `fable` if your account has usage credits for it.
 
 ## Guardrails and their limits
 
 - Approvals are recorded only by a hook that reads what you type.
+- **Nothing is pushed without a human.** A story branch can be pushed only after you type `/sdlc-factory:approve <KEY> release`. Any other push Claude attempts in a factory repository asks you first.
 - In any repository that uses the factory, run or no run, Claude cannot push to `main`, `master`, the base branch or anything listed in `protectedBranches`, including a plain `git push` while on one of them. Your own terminal is not affected, so turn on branch protection on the server too.
 - While a run is active, hooks block edits to factory state and config, force pushes, merges, write operations through database MCP tools, and, for the file editing tools only, builder changes to existing tests and agent writes outside the worktree. With no run active, a config change asks you first.
 - Tracked files changed after verification are reverted before a verdict is recorded; a copy is kept as a patch in `.sdlc/runs/<KEY>/`.

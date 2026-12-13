@@ -130,6 +130,8 @@ class Run {
   }
 
   gateNeeded(gate) {
+    // Nothing is pushed without a human: the release approval is that permission.
+    if (gate === 'release' && this.config.release.mode === 'pr') return true;
     const mode = this.config.gates[gate] ?? 'always';
     if (mode === 'never') return false;
     if (mode === 'always') return true;
@@ -226,13 +228,13 @@ export function nextAction(root, key) {
     case 'awaiting-approval':
       return {
         action: 'wait-human', stage: s.stage, gate: s.pendingGate,
-        message: `Human approval needed for "${s.pendingGate}". The user must type /${PLUGIN}:approve ${key} ${s.pendingGate}  (or /${PLUGIN}:reject ${key} ${s.pendingGate} <reason>). You cannot do this for them.`,
+        message: `Human approval needed for "${s.pendingGate}".${s.pendingGate === 'release' && run.config.release.mode === 'pr' ? ` Approving lets the factory push branch ${s.branch} and open a pull request.` : ''} The user must type /${PLUGIN}:approve ${key} ${s.pendingGate}  (or /${PLUGIN}:reject ${key} ${s.pendingGate} <reason>). You cannot do this for them.`,
         review: DOCS[GATE_STAGE[s.pendingGate]] ? posix(run.doc(DOCS[GATE_STAGE[s.pendingGate]].file)) : posix(run.docDir),
       };
     case 'needs-human':
       return { action: 'wait-human', stage: s.stage, message: `${s.blocked.reason} After addressing it, the user types /${PLUGIN}:retry ${key} <guidance>.` };
     case 'release':
-      return { action: 'spawn', stage: s.stage, agents: [run.spawn('release-manager', `Release mode "${run.config.release.mode}" into ${run.config.baseBranch} from ${s.branch}. Never merge. Write release.md and commit that file before you push, so the pull request contains it.`)], then: done(`submit ${key}`) };
+      return { action: 'spawn', stage: s.stage, agents: [run.spawn('release-manager', `Release mode "${run.config.release.mode}" into ${run.config.baseBranch} from ${s.branch}. Never merge. Write release.md and commit that file before you push, so the pull request contains it. Push only with: git push -u origin ${s.branch}`)], then: done(`submit ${key}`) };
     case 'deploy':
       return { action: 'run', stage: s.stage, command: `deploy ${key}` };
     default:

@@ -70,7 +70,7 @@ function report(f, name, value) {
   return f.factory('verdict', 'S-1', name, value, '--report', `.sdlc/inbox/S-1-${name}.md`);
 }
 
-test('happy path reaches done; low-risk change needs no release approval', () => {
+test('happy path reaches done; even a low-risk release waits for approval', () => {
   const f = setup();
   toBuild(f);
   write(f.wt, 'b.js', 'export const b = 2;\n');
@@ -84,7 +84,13 @@ test('happy path reaches done; low-risk change needs no release approval', () =>
   assert.equal(f.stage(), 'qa');
   report(f, 'qa', 'PASS');
   report(f, 'approver', 'APPROVE');
+  assert.equal(f.stage(), 'awaiting-approval');
+  const push = () => f.hook('guard.mjs', { tool_name: 'Bash', tool_input: { command: 'git push -u origin sdlc/S-1' } });
+  assert.match(push(), /deny/, 'no push before approval');
+  f.type('/sdlc-factory:approve S-1 release');
   assert.equal(f.stage(), 'release');
+  assert.equal(push(), '', 'approved release may push');
+  assert.match(f.hook('guard.mjs', { tool_name: 'Bash', tool_input: { command: 'git push --force-with-lease origin sdlc/S-1' } }), /deny/);
   write(f.wt, 'docs/sdlc/S-1/release.md', 'notes');
   f.must('submit', 'S-1');
   assert.equal(f.stage(), 'done');
@@ -169,7 +175,7 @@ test('verdicts must match the report, and code changed after verify is reverted'
 test('guard denies dangerous calls and stays quiet without a run', () => {
   const f = setup();
   const bash = (command, agent_type) => f.hook('guard.mjs', { tool_name: 'Bash', tool_input: { command }, agent_type });
-  assert.equal(bash('git push --force origin feature/x'), '');
+  assert.match(bash('git push --force origin feature/x'), /"ask"/);
   f.must('new', 'S-1', '--from', '.sdlc/inbox/S-1.md');
   assert.match(bash('git push --force'), /deny/);
   assert.match(bash('git push origin main'), /deny/);
@@ -282,7 +288,7 @@ test('guard closes the bypasses without blocking ordinary work', () => {
   assert.match(call('mcp__mongodb__delete-many', { filter: {} }), /deny/);
   assert.match(call('mcp__github__push_files', {}, 'sdlc-factory:builder'), /deny/);
   assert.match(call('mcp__github__merge_pull_request', {}), /deny/);
-  assert.equal(call('mcp__gitlab__create_merge_request', {}, 'sdlc-factory:release-manager'), '');
+  assert.match(call('mcp__gitlab__create_merge_request', { source_branch: 'sdlc/S-1' }, 'sdlc-factory:release-manager'), /approve S-1 release/);
   assert.equal(call('mcp__gitlab__list_merge_requests', {}), '');
   assert.match(call('Edit', { file_path: path.join(f.wt, 'tests/b.test.js') }, 'sdlc-factory:builder'), /locked/);
 });
@@ -319,11 +325,12 @@ test('pushes to main branches are blocked, with or without a run', () => {
     'git push origin feature:main', 'git push origin :main', 'git push --delete origin main', 'git push --all', 'npm test && git push']) {
     assert.match(bash(command), /deny/, command);
   }
-  for (const command of ['git push origin feature/x', 'git push origin main-docs', 'git push --tags origin', 'git commit -m "push to main"', 'git log main']) {
-    assert.equal(bash(command), '', command);
+  for (const command of ['git push origin feature/x', 'git push origin main-docs', 'git push --tags origin', 'gh pr create --fill']) {
+    assert.match(bash(command), /"ask"/, command);
   }
+  for (const command of ['git commit -m "push to main"', 'git log main']) assert.equal(bash(command), '', command);
   f.must('new', 'S-1', '--from', '.sdlc/inbox/S-1.md');
-  assert.equal(bash('cd .sdlc/worktrees/S-1 && git push -u origin HEAD'), '');
-  assert.equal(bash('git -C .sdlc/worktrees/S-1 push'), '');
+  assert.match(bash('cd .sdlc/worktrees/S-1 && git push -u origin HEAD'), /approve S-1 release/);
+  assert.match(bash('git -C .sdlc/worktrees/S-1 push'), /approve S-1 release/);
   assert.match(f.hook('guard.mjs', { tool_name: 'mcp__github__push_files', tool_input: { branch: 'main' } }), /deny/);
 });

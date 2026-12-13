@@ -20,6 +20,7 @@ const DB_TOOL = /^mcp__.*(sql|db|database|postgres|mysql|oracle|mongo|sqlite|sno
 const DB_WRITE_NAME = /(^|[_-])(insert|update|delete|drop|create|write|remove|upsert|replace|truncate)([_-]|[A-Z]|$)/;
 const SQL_STATEMENT = /^\s*\(?\s*(insert|update|delete|merge|drop|alter|truncate|create|grant|revoke|replace|upsert|call|exec|execute|copy)\b/i;
 const SQL_IN_CTE = /^\s*with\b[\s\S]*\b(insert\s+into|delete\s+from|update\s+[\w.]+\s+set)\b/i;
+const PUSH_TOOL = /^mcp__.*(push_files|create_or_update_file|delete_file|create_branch|create_?pull_?request|create_merge_request)/i;
 const MERGE_TOOL = /^mcp__.*?__(accept_merge_request|merge(_?(pull_?request|merge_?request|pr|branch))?)$/i;
 const HOST_WRITE = /^mcp__.*(createJira|editJira|transitionJira|addComment|addOrEdit|addWorklog|createConfluence|updateConfluence|executeWrite|executeDestructive|createPullRequest|create_pull_request|create_merge_request|push_files|create_or_update_file|delete_file|create_branch)/i;
 // "git <subcommand>", allowing global options such as -C <dir> or -c k=v before it.
@@ -46,8 +47,9 @@ const currentBranch = (dir) => {
 };
 const unquote = (word) => word.replace(/^["']+|["')]+$/g, '');
 
-/** The protected branch a shell command would push to, or null. Follows "cd" and "git -C". */
-export function protectedPush(command, cwd, isProtected) {
+/** What a shell command would push: branch names, following "cd" and "git -C". */
+export function pushPlan(command, cwd) {
+  const plan = { pushes: false, everything: false, risky: false, branches: [] };
   let dir = cwd;
   for (const segment of command.split(/&&|\|\||[;&|\n]/)) {
     const words = (segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map(unquote);
@@ -62,21 +64,64 @@ export function protectedPush(command, cwd, isProtected) {
     }
     if (words[i] !== 'push') continue;
     const args = words.slice(i + 1).filter((w) => !/^\d?>/.test(w));
-    if (args.some((a) => a === '--all' || a === '--mirror')) return 'every branch';
+    plan.pushes = true;
+    if (args.some((a) => a === '--all' || a === '--mirror')) plan.everything = true;
+    // Deleting, forcing or sending tags is never covered by a release approval.
+    if (args.some((a) => /^(-f|-d|--force.*|--delete|--tags|--follow-tags)$/.test(a) || /^[+:]/.test(a))) plan.risky = true;
     const positional = args.filter((a) => !a.startsWith('-'));
     // With no refspec git pushes the branch that is checked out.
     const refspecs = positional.length > 1 ? positional.slice(1) : args.includes('--tags') ? [] : ['HEAD'];
     for (const spec of refspecs) {
       let target = spec.replace(/^\+/, '').split(':').pop().replace(/^refs\/heads\//, '');
       if (target === 'HEAD' || target === '@') target = currentBranch(repo);
-      if (target && isProtected(target)) return target;
+      plan.branches.push(target ?? '(unknown)');
     }
   }
-  return null;
+  return plan;
+}
+
+/** True only for a story branch whose release a human approved and whose code has not changed since. */
+function releaseApproved(root, runs, branch, artifactDir) {
+  const run = runs.find((r) => r.branch === branch);
+  if (run?.stage !== 'release' || !run.approvals.release) return false;
+  try {
+    return !git(root, ['diff', '--name-only', run.approvals.release.sha, run.branch, '--', '.', `:(exclude)${artifactDir}`]);
+  } catch {
+    return false;
+  }
+}
+
+/** Every push needs a human: a typed release approval for story branches, a prompt for anything else. */
+function pushPermission(input, root, runs) {
+  const { tool_name: tool = '', tool_input: args = {} } = input;
+  const { artifactDir } = loadConfig(root);
+  let branches;
+  let risky = false;
+  if (tool === 'Bash' || tool === 'PowerShell') {
+    const command = String(args.command ?? '');
+    const plan = pushPlan(command, input.cwd ?? root);
+    const opensPr = /\bgh(\.exe)?\s+pr\s+create\b/i.test(command);
+    if (!plan.pushes && !opensPr) return null;
+    branches = plan.pushes ? plan.branches : [currentBranch(input.cwd ?? root)];
+    risky = plan.risky;
+  } else if (PUSH_TOOL.test(tool)) {
+    branches = [String(args.branch ?? args.head ?? args.source_branch ?? '(unknown)').replace(/^refs\/heads\//, '')];
+    risky = /delete/i.test(tool);
+  } else return null;
+
+  if (!risky && branches.length && branches.every((b) => releaseApproved(root, runs, b, artifactDir))) return null;
+  const story = runs.find((r) => branches.includes(r.branch));
+  if (story) return deny(`Branch ${story.branch} may be pushed only after a human types /sdlc-factory:approve ${story.key} release.`);
+  return { decision: 'ask', reason: `This pushes ${branches.join(', ') || 'tags'} to a remote. Nothing is pushed without your approval.` };
 }
 
 /** Returns {decision, reason} to deny or escalate a tool call, or null to stay out of the way. */
 export function decide(input, root, runs, inUse = true) {
+  const verdict = rules(input, root, runs, inUse);
+  return verdict ?? (inUse ? pushPermission(input, root, runs) : null);
+}
+
+function rules(input, root, runs, inUse) {
   const { tool_name: tool = '', tool_input: args = {}, agent_type: agent = '' } = input;
   const role = agent.startsWith('sdlc-factory:') ? agent.slice('sdlc-factory:'.length) : null;
   const isShell = tool === 'Bash' || tool === 'PowerShell';
@@ -93,7 +138,8 @@ export function decide(input, root, runs, inUse = true) {
   const guarded = new Set([...config.protectedBranches, config.baseBranch].map((b) => b.toLowerCase()));
   const isProtected = (branch) => guarded.has(String(branch).replace(/^refs\/heads\//, '').toLowerCase());
   if (isShell) {
-    const target = protectedPush(cmd, input.cwd ?? root, isProtected);
+    const plan = pushPlan(cmd, input.cwd ?? root);
+    const target = plan.everything ? 'every branch' : plan.branches.find(isProtected);
     if (target) return deny(`Pushing to ${target} is blocked. Push a feature branch and open a pull request.`);
   } else if (/^mcp__.*(push_files|create_or_update_file|delete_file)/i.test(tool) && isProtected(args.branch ?? config.baseBranch)) {
     return deny('Writing straight to a main branch is blocked. Use a feature branch and a pull request.');
