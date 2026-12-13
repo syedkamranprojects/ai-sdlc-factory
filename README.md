@@ -151,7 +151,7 @@ Check `commands` after `init`: with no `test` command the run stops at verificat
 | Deploy | deploy (optional) | engine: deploy, smoke, rollback | | human, always |
 | Maintain | incident | incident-analyst (Sonnet) | new story | you decide to run it |
 
-Artifacts are committed on branch `sdlc/<KEY>` under `docs/sdlc/<KEY>/`. Each story has its own worktree, so several can run at once. Run state lives in `.sdlc/`, which is excluded from Git, so it never blocks a merge. The factory never merges.
+A new story fetches `baseBranch` and starts branch `sdlc/<KEY>` from the remote's latest commit. Offline or with no remote it uses the local branch, and it warns when local commits are left out. Artifacts are committed on that branch under `docs/sdlc/<KEY>/`. Each story has its own worktree, so several can run at once. Run state lives in `.sdlc/`, which is excluded from Git, so it never blocks a merge. The factory never merges.
 
 **Loops are capped.** A failed verify gets 3 fix rounds and failed review or QA gets 2, then the run stops at `needs-human`. After a fix, verify reruns, then security, code and every reviewer that did not pass.
 
@@ -172,12 +172,13 @@ Use a **read-only database account**, and point QA at a local or test environmen
 
 ## Configuration
 
-`sdlc.config.json` overrides the defaults in `scripts/config.mjs`: `baseBranch`, `commands`, `gates` (`always`, `high-risk`, `never`), `limits`, `models`, `policies`, `paths`, `maxDiffLines`, `release.mode` (`pr` or `branch`). On a mixed Windows and Unix team, a command can be `{ "win32": "gradlew.bat test", "default": "./gradlew test" }`. Any `models` entry can be `fable` if your account has usage credits for it.
+`sdlc.config.json` overrides the defaults in `scripts/config.mjs`: `baseBranch`, `protectedBranches`, `commands`, `gates` (`always`, `high-risk`, `never`), `limits`, `models`, `policies`, `paths`, `maxDiffLines`, `release.mode` (`pr` or `branch`). On a mixed Windows and Unix team, a command can be `{ "win32": "gradlew.bat test", "default": "./gradlew test" }`. Any `models` entry can be `fable` if your account has usage credits for it.
 
 ## Guardrails and their limits
 
 - Approvals are recorded only by a hook that reads what you type.
-- While a run is active, hooks block edits to factory state and config, force pushes, pushes to the base branch, merges, write operations through database MCP tools, and, for the file editing tools only, builder changes to existing tests and agent writes outside the worktree. With no run active, a config change asks you first.
+- In any repository that uses the factory, run or no run, Claude cannot push to `main`, `master`, the base branch or anything listed in `protectedBranches`, including a plain `git push` while on one of them. Your own terminal is not affected, so turn on branch protection on the server too.
+- While a run is active, hooks block edits to factory state and config, force pushes, merges, write operations through database MCP tools, and, for the file editing tools only, builder changes to existing tests and agent writes outside the worktree. With no run active, a config change asks you first.
 - Tracked files changed after verification are reverted before a verdict is recorded; a copy is kept as a patch in `.sdlc/runs/<KEY>/`.
 - The engine runs the quality commands itself and ties results to a commit.
 

@@ -5,6 +5,8 @@ import { CONFIG_FILE, readJson } from './lib.mjs';
 
 export const DEFAULTS = {
   baseBranch: 'main',
+  // Claude may never push to these (baseBranch is always included).
+  protectedBranches: ['main', 'master'],
   artifactDir: 'docs/sdlc',
   commands: { setup: '', lint: '', typecheck: '', test: '', build: '', security: '', deploy: '', smoke: '', rollback: '' },
   commandTimeoutMinutes: 20,

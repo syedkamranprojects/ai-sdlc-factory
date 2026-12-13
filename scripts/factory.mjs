@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The SDLC state machine. All stage transitions, loop caps, gate commands and
 // escalation rules live here so that no prompt can talk its way past them.
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -240,6 +240,41 @@ export function nextAction(root, key) {
   }
 }
 
+/** Picks the commit a story starts from: the remote's latest base branch, else the local one. */
+function resolveBase(root, base) {
+  const commit = (ref) => {
+    try { return git(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]); } catch { return null; }
+  };
+  const local = commit(`refs/heads/${base}`);
+  const remotes = git(root, ['remote']).split('\n').filter(Boolean);
+  let configured = '';
+  try { configured = git(root, ['config', `branch.${base}.remote`]); } catch { /* no upstream */ }
+  const remote = remotes.includes(configured) ? configured : remotes.includes('origin') ? 'origin' : null;
+
+  let note = 'no remote: started from the local branch';
+  if (remote) {
+    const tracking = `refs/remotes/${remote}/${base}`;
+    try {
+      // Never wait for a password prompt: an unreachable remote must not hang the run.
+      execFileSync('git', ['fetch', '--quiet', '--no-tags', remote, `+refs/heads/${base}:${tracking}`], {
+        cwd: root, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+      });
+      const sha = commit(tracking);
+      const ahead = local ? Number(git(root, ['rev-list', '--count', `${sha}..${local}`])) : 0;
+      const warning = ahead ? `; WARNING: ${ahead} local commit(s) on ${base} are not on ${remote} and are NOT included` : '';
+      return { sha, note: `started from ${remote}/${base}${warning}` };
+    } catch {
+      const sha = local ?? commit(tracking);
+      if (sha) return { sha, note: `WARNING: could not fetch ${base} from ${remote}: started from the last local copy, which may be out of date` };
+    }
+  }
+  if (local) return { sha: local, note };
+  const other = commit(base);
+  if (other) return { sha: other, note };
+  throw new FactoryError(`Base branch "${base}" not found. Set baseBranch in ${CONFIG_FILE}.`);
+}
+
 export function newRun(root, key, storyFile) {
   if (!KEY_RE.test(key ?? '')) throw new FactoryError(`Invalid story key: ${key}`);
   const previous = fs.existsSync(statePath(root, key)) ? readJson(statePath(root, key)) : null;
@@ -247,12 +282,7 @@ export function newRun(root, key, storyFile) {
   if (!storyFile || !fs.existsSync(storyFile)) throw new FactoryError('Pass the story text with --from <file>.');
   const config = loadConfig(root);
   ensureIgnored(root);
-  let baseSha;
-  try {
-    baseSha = git(root, ['rev-parse', '--verify', `${config.baseBranch}^{commit}`]);
-  } catch {
-    throw new FactoryError(`Base branch "${config.baseBranch}" not found. Set baseBranch in ${CONFIG_FILE}.`);
-  }
+  const { sha: baseSha, note: baseNote } = resolveBase(root, config.baseBranch);
   const branch = `sdlc/${key}`;
   const worktree = `.sdlc/worktrees/${key}`;
   if (fs.existsSync(path.join(root, worktree))) {
@@ -267,8 +297,8 @@ export function newRun(root, key, storyFile) {
   if (git(root, ['branch', '--list', branch])) git(root, ['branch', '-m', branch, `${branch}-old-${Date.now()}`]);
   git(root, ['worktree', 'add', '-q', '-b', branch, worktree, baseSha]);
   writeJson(statePath(root, key), {
-    key, stage: 'requirements', branch, worktree, baseSha, createdAt: now(), updatedAt: now(),
-    rounds: { review: 0, verify: 0 }, approvals: {}, reviews: {}, feedback: [], history: [{ at: now(), event: 'created' }],
+    key, stage: 'requirements', branch, worktree, baseSha, baseNote, createdAt: now(), updatedAt: now(),
+    rounds: { review: 0, verify: 0 }, approvals: {}, reviews: {}, feedback: [], history: [{ at: now(), event: `created: ${baseNote}` }],
   });
   const run = new Run(root, key);
   fs.mkdirSync(run.docDir, { recursive: true });
@@ -558,7 +588,10 @@ function cli(argv) {
   const locked = (fn) => brief(withLock(root, key, () => fn()));
   switch (cmd) {
     case 'init': return init(root);
-    case 'new': return brief(newRun(root, key, file('--from')));
+    case 'new': {
+      const s = newRun(root, key, file('--from'));
+      return { ...brief(s), base: s.baseNote };
+    }
     case 'next': return nextAction(root, key);
     case 'submit': return locked(() => submit(root, key));
     case 'verify': return locked(() => verify(root, key));

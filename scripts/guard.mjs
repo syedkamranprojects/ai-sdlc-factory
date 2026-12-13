@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.mjs';
-import { CONFIG_FILE, isActive, listRuns, matchesAny, repoRoot } from './lib.mjs';
+import { CONFIG_FILE, git, isActive, listRuns, matchesAny, repoRoot } from './lib.mjs';
 
 const STATE = /\.sdlc[\\/]+runs/i;
 const CONFIG = /sdlc\.config\.json/i;
@@ -41,6 +41,40 @@ export function writesSql(args) {
 
 const deny = (reason) => ({ decision: 'deny', reason });
 
+const currentBranch = (dir) => {
+  try { return git(dir, ['symbolic-ref', '--short', 'HEAD']); } catch { return null; }
+};
+const unquote = (word) => word.replace(/^["']+|["')]+$/g, '');
+
+/** The protected branch a shell command would push to, or null. Follows "cd" and "git -C". */
+export function protectedPush(command, cwd, isProtected) {
+  let dir = cwd;
+  for (const segment of command.split(/&&|\|\||[;&|\n]/)) {
+    const words = (segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map(unquote);
+    if (/^(cd|pushd|Set-Location)$/i.test(words[0] ?? '') && words[1]) dir = path.resolve(dir, words.at(-1));
+    const start = words.findIndex((w) => /(^|[\\/(])git(\.exe)?$/i.test(w));
+    if (start === -1) continue;
+    let i = start + 1;
+    let repo = dir;
+    while (words[i]?.startsWith('-')) {
+      if (words[i] === '-C') repo = path.resolve(repo, words[i + 1] ?? '.');
+      i += ['-C', '-c'].includes(words[i]) ? 2 : 1;
+    }
+    if (words[i] !== 'push') continue;
+    const args = words.slice(i + 1).filter((w) => !/^\d?>/.test(w));
+    if (args.some((a) => a === '--all' || a === '--mirror')) return 'every branch';
+    const positional = args.filter((a) => !a.startsWith('-'));
+    // With no refspec git pushes the branch that is checked out.
+    const refspecs = positional.length > 1 ? positional.slice(1) : args.includes('--tags') ? [] : ['HEAD'];
+    for (const spec of refspecs) {
+      let target = spec.replace(/^\+/, '').split(':').pop().replace(/^refs\/heads\//, '');
+      if (target === 'HEAD' || target === '@') target = currentBranch(repo);
+      if (target && isProtected(target)) return target;
+    }
+  }
+  return null;
+}
+
 /** Returns {decision, reason} to deny or escalate a tool call, or null to stay out of the way. */
 export function decide(input, root, runs, inUse = true) {
   const { tool_name: tool = '', tool_input: args = {}, agent_type: agent = '' } = input;
@@ -53,6 +87,17 @@ export function decide(input, root, runs, inUse = true) {
     return deny('Approvals come only from the user typing the command.');
   }
   if (!inUse) return null;
+
+  // Main branches are protected in every repository that uses the factory, run or no run.
+  const config = loadConfig(root);
+  const guarded = new Set([...config.protectedBranches, config.baseBranch].map((b) => b.toLowerCase()));
+  const isProtected = (branch) => guarded.has(String(branch).replace(/^refs\/heads\//, '').toLowerCase());
+  if (isShell) {
+    const target = protectedPush(cmd, input.cwd ?? root, isProtected);
+    if (target) return deny(`Pushing to ${target} is blocked. Push a feature branch and open a pull request.`);
+  } else if (/^mcp__.*(push_files|create_or_update_file|delete_file)/i.test(tool) && isProtected(args.branch ?? config.baseBranch)) {
+    return deny('Writing straight to a main branch is blocked. Use a feature branch and a pull request.');
+  }
   // With no run active the user may still ask for config help, so prompt them instead of refusing.
   const configChange = () => (active ? deny('Gate configuration cannot change while a run is active.') : { decision: 'ask', reason: `This changes ${CONFIG_FILE}, which controls factory gates and the commands it runs.` });
 
@@ -76,9 +121,7 @@ export function decide(input, root, runs, inUse = true) {
     if (writes && STATE.test(cmd)) return deny('Do not modify factory state from the shell.');
     if (writes && CONFIG.test(cmd)) return configChange();
     if (!active) return null;
-    const base = loadConfig(root).baseBranch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     if (gitCall(cmd, String.raw`push\b[^|;&]*(\s--force(?!-with-lease)\b|\s-f\b|\s\+[\w/.-])`)) return deny('Force push is blocked while a factory run is active.');
-    if (gitCall(cmd, String.raw`push\b[^|;&]*[\s:+](refs/heads/)?${base}(?=$|\s|["';&|])`)) return deny('Pushing to the base branch is blocked. Release goes through a pull request.');
     if (/\bgh(\.exe)?\s+(pr\s+merge|api\b[^|;&]*\/merges?\b)/i.test(cmd)) return deny('The factory never merges. A person merges the pull request.');
     if (role && gitCall(cmd, String.raw`(merge|rebase|reset\s+--hard)(?![\w-])`)) return deny('Factory agents may not merge, rebase or hard-reset.');
     if (role && role !== 'release-manager' && gitCall(cmd, String.raw`push(?![\w-])`)) return deny('Only the release manager may push.');

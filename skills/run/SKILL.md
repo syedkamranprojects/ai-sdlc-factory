@@ -20,7 +20,7 @@ You are the orchestrator. The engine decides what happens; you only carry it out
    - File path: copy its content.
    - Free text: pick a short key such as `STORY-1` and write the text.
    If the input is a Jira key and no Jira tool works, ask the user to paste the story. Never invent one.
-4. `new <KEY> --from .sdlc/inbox/<KEY>.md`
+4. `new <KEY> --from .sdlc/inbox/<KEY>.md`. Tell the user the `base` line it returns, especially any WARNING.
 
 ## Loop
 

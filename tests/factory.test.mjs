@@ -169,7 +169,7 @@ test('verdicts must match the report, and code changed after verify is reverted'
 test('guard denies dangerous calls and stays quiet without a run', () => {
   const f = setup();
   const bash = (command, agent_type) => f.hook('guard.mjs', { tool_name: 'Bash', tool_input: { command }, agent_type });
-  assert.equal(bash('git push --force'), '');
+  assert.equal(bash('git push --force origin feature/x'), '');
   f.must('new', 'S-1', '--from', '.sdlc/inbox/S-1.md');
   assert.match(bash('git push --force'), /deny/);
   assert.match(bash('git push origin main'), /deny/);
@@ -285,4 +285,45 @@ test('guard closes the bypasses without blocking ordinary work', () => {
   assert.equal(call('mcp__gitlab__create_merge_request', {}, 'sdlc-factory:release-manager'), '');
   assert.equal(call('mcp__gitlab__list_merge_requests', {}), '');
   assert.match(call('Edit', { file_path: path.join(f.wt, 'tests/b.test.js') }, 'sdlc-factory:builder'), /locked/);
+});
+
+test('a story starts from the remote base branch, and falls back to local when unreachable', () => {
+  const f = setup();
+  const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const temp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-'));
+  const bare = temp();
+  const other = temp();
+  git(bare, 'init', '-q', '--bare', '-b', 'main');
+  git(f.root, 'remote', 'add', 'origin', bare);
+  git(f.root, 'push', '-q', 'origin', 'main');
+  git(other, 'clone', '-q', bare, '.');
+  git(other, '-c', 'user.email=a@example.test', '-c', 'user.name=a', 'commit', '-q', '--allow-empty', '-m', 'teammate');
+  git(other, 'push', '-q', 'origin', 'main');
+  git(f.root, 'commit', '-q', '--allow-empty', '-m', 'unpushed');
+
+  const first = f.must('new', 'S-1', '--from', '.sdlc/inbox/S-1.md');
+  assert.match(first.base, /started from origin\/main; WARNING: 1 local commit/);
+  assert.equal(f.must('status', 'S-1').baseSha, git(other, 'rev-parse', 'HEAD'));
+
+  git(f.root, 'remote', 'set-url', 'origin', path.join(bare, 'missing'));
+  const second = f.must('new', 'S-2', '--from', '.sdlc/inbox/S-1.md');
+  assert.match(second.base, /could not fetch/);
+  assert.equal(f.must('status', 'S-2').baseSha, git(f.root, 'rev-parse', 'main'));
+});
+
+test('pushes to main branches are blocked, with or without a run', () => {
+  const f = setup();
+  const bash = (command) => f.hook('guard.mjs', { tool_name: 'Bash', tool_input: { command } });
+  // Checked out on main: a bare push would update it.
+  for (const command of ['git push', 'git push origin', 'git push -u origin HEAD', 'git push origin main', 'git push origin master',
+    'git push origin feature:main', 'git push origin :main', 'git push --delete origin main', 'git push --all', 'npm test && git push']) {
+    assert.match(bash(command), /deny/, command);
+  }
+  for (const command of ['git push origin feature/x', 'git push origin main-docs', 'git push --tags origin', 'git commit -m "push to main"', 'git log main']) {
+    assert.equal(bash(command), '', command);
+  }
+  f.must('new', 'S-1', '--from', '.sdlc/inbox/S-1.md');
+  assert.equal(bash('cd .sdlc/worktrees/S-1 && git push -u origin HEAD'), '');
+  assert.equal(bash('git -C .sdlc/worktrees/S-1 push'), '');
+  assert.match(f.hook('guard.mjs', { tool_name: 'mcp__github__push_files', tool_input: { branch: 'main' } }), /deny/);
 });
