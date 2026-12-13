@@ -6,10 +6,10 @@ It follows the six stages of [Anthropic's AI-native SDLC playbook](https://claud
 
 ## Install
 
-Needs Claude Code, Node 18+ and Git 2.31+. Replace `<owner>` with the GitHub account that holds this repository:
+Needs Claude Code, Node 18+ and Git 2.31+.
 
 ```powershell
-claude plugin marketplace add <owner>/sdlc-factory
+claude plugin marketplace add syedkamranprojects/ai-sdlc-factory
 ```
 
 ```powershell
